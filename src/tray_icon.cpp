@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cwchar>
 #include <vector>
 
@@ -49,6 +50,21 @@ constexpr int kSupersample = 2;
 // same curve thickens it slightly, which measured out as acceptable.
 constexpr int kCoverageGammaPercent = 220;
 
+// The icon and the supersampled buffer the glyphs land in are the same kind of
+// surface, differing only in size: top-down so a row index is a row index, and
+// 32bpp because the alpha channel is what the tray composites through.
+unique_bitmap create_dib(HDC dc, int width, int height, void*& pixels) {
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    pixels = nullptr;
+    return unique_bitmap(CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0));
+}
+
 } // namespace
 
 IconRenderer::IconRenderer(COLORREF text_color)
@@ -61,16 +77,24 @@ IconRenderer::IconRenderer(COLORREF text_color)
     }
 }
 
-void IconRenderer::ensure_font(UINT dpi) {
-    if (font_ && dpi == font_dpi_) {
+void IconRenderer::ensure_resources(UINT dpi) {
+    // The bitmaps count towards "already built" as much as the font does. They
+    // are all made below in one go, so keying the cache on the font alone would
+    // let one failed CreateDIBSection latch: the fit that succeeded beside it
+    // stamps the DPI as done, and render() then bails on the missing bitmap for
+    // the life of the process instead of losing the single frame it used to.
+    // The pixel pointers stand in for their bitmaps rather than the handles:
+    // CreateDIBSection either hands back both or neither, and the pointers are
+    // what the render below actually writes through.
+    if (font_ && staging_pixels_ && color_pixels_ && mask_ && dpi == font_dpi_) {
         return;
     }
 
     // Dropped before the sizes move, because the fit below can come up empty:
-    // render() decides there is nothing to draw by looking at font_ alone, and
-    // an old one left in place would be drawn at the previous DPI's em, with its
-    // baseline, into a bitmap of the new size. A failed fit is retried on the
-    // next render, which is the only work left on that path anyway.
+    // render() draws nothing without a font, and an old one left in place would
+    // be drawn at the previous DPI's em, with its baseline, into a bitmap of the
+    // new size. A failed fit is retried on the next render, which is the only
+    // work left on that path anyway.
     font_.reset();
     baseline_ = 0;
 
@@ -85,6 +109,21 @@ void IconRenderer::ensure_font(UINT dpi) {
     // filters that back down to the icon size.
     width_ = icon_width_ * kSupersample;
     height_ = icon_height_ * kSupersample;
+
+    if (!dc_) {
+        return;
+    }
+
+    // Nothing about these three depends on the text, so they are built here with
+    // the font rather than per render: CreateIconIndirect copies what it is
+    // handed, which is what lets the same bitmaps outlive every icon they make.
+    staging_ = create_dib(dc_.get(), width_, height_, staging_pixels_);
+    color_ = create_dib(dc_.get(), icon_width_, icon_height_, color_pixels_);
+    // A zeroed AND mask leaves visibility entirely to the alpha channel.
+    // CreateBitmap copies the bits, so the buffer is only needed right here.
+    const size_t mask_stride = ((static_cast<size_t>(icon_width_) + 15) / 16) * 2;
+    const std::vector<BYTE> mask_bits(mask_stride * static_cast<size_t>(icon_height_), 0);
+    mask_.reset(CreateBitmap(icon_width_, icon_height_, 1, 1, mask_bits.data()));
 
     // Segoe UI by name rather than the shell's lfMessageFont: on Chinese Windows
     // that resolves to Microsoft YaHei UI, which ships embedded bitmap strikes
@@ -102,10 +141,6 @@ void IconRenderer::ensure_font(UINT dpi) {
     // arbitrary taskbar through its alpha channel, and subpixel coverage would
     // show up as colored fringes on the glyph edges.
     base.lfQuality = ANTIALIASED_QUALITY;
-
-    if (!dc_) {
-        return;
-    }
 
     const int width_budget = std::max(width_ * kFillPercent / 100, 1);
     const int height_budget = std::max(height_ * kFillPercent / 100, 1);
@@ -150,26 +185,17 @@ void IconRenderer::ensure_font(UINT dpi) {
 }
 
 unique_icon IconRenderer::render(std::wstring_view text, UINT dpi) {
-    ensure_font(dpi);
-    if (!dc_ || !font_ || text.empty()) {
+    ensure_resources(dpi);
+    if (!dc_ || !font_ || !staging_pixels_ || !color_pixels_ || !mask_ || text.empty()) {
         return {};
     }
 
-    BITMAPINFO info{};
-    info.bmiHeader.biSize = sizeof(info.bmiHeader);
-    info.bmiHeader.biWidth = width_;
-    info.bmiHeader.biHeight = -height_; // top-down, so row order matches the loop below
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
+    // The staging bitmap now outlives the render that drew into it, and its
+    // pixels are read back as coverage, so the previous glyphs have to go before
+    // this text is drawn over them.
+    std::memset(staging_pixels_, 0, static_cast<size_t>(width_) * height_ * 4);
 
-    void* pixels = nullptr;
-    unique_bitmap sample(CreateDIBSection(dc_.get(), &info, DIB_RGB_COLORS, &pixels, nullptr, 0));
-    if (!sample || !pixels) {
-        return {};
-    }
-
-    const HGDIOBJ previous_bitmap = SelectObject(dc_.get(), sample.get());
+    const HGDIOBJ previous_bitmap = SelectObject(dc_.get(), staging_.get());
     const HGDIOBJ previous_font = SelectObject(dc_.get(), font_.get());
     SetBkMode(dc_.get(), TRANSPARENT);
     // GDI leaves the alpha channel untouched, so the glyphs are drawn white on
@@ -188,20 +214,12 @@ unique_icon IconRenderer::render(std::wstring_view text, UINT dpi) {
     SelectObject(dc_.get(), previous_font);
     SelectObject(dc_.get(), previous_bitmap);
 
-    info.bmiHeader.biWidth = icon_width_;
-    info.bmiHeader.biHeight = -icon_height_;
-    void* icon_pixels = nullptr;
-    unique_bitmap color(CreateDIBSection(dc_.get(), &info, DIB_RGB_COLORS, &icon_pixels, nullptr, 0));
-    if (!color || !icon_pixels) {
-        return {};
-    }
-
     const int red = GetRValue(text_color_);
     const int green = GetGValue(text_color_);
     const int blue = GetBValue(text_color_);
     const int taps = kSupersample * kSupersample;
-    const BYTE* const source = static_cast<const BYTE*>(pixels);
-    BYTE* pixel = static_cast<BYTE*>(icon_pixels);
+    const BYTE* const source = static_cast<const BYTE*>(staging_pixels_);
+    BYTE* pixel = static_cast<BYTE*>(color_pixels_);
     for (int y = 0; y < icon_height_; ++y) {
         for (int x = 0; x < icon_width_; ++x, pixel += 4) {
             // Box filter the supersampled coverage. Hinting can align stems to
@@ -226,18 +244,10 @@ unique_icon IconRenderer::render(std::wstring_view text, UINT dpi) {
         }
     }
 
-    // A zeroed AND mask leaves visibility entirely to the alpha channel.
-    const size_t mask_stride = ((static_cast<size_t>(icon_width_) + 15) / 16) * 2;
-    const std::vector<BYTE> mask_bits(mask_stride * static_cast<size_t>(icon_height_), 0);
-    unique_bitmap mask(CreateBitmap(icon_width_, icon_height_, 1, 1, mask_bits.data()));
-    if (!mask) {
-        return {};
-    }
-
     ICONINFO icon_info{};
     icon_info.fIcon = TRUE;
-    icon_info.hbmMask = mask.get();
-    icon_info.hbmColor = color.get();
+    icon_info.hbmMask = mask_.get();
+    icon_info.hbmColor = color_.get();
     return unique_icon(CreateIconIndirect(&icon_info)); // copies both bitmaps
 }
 

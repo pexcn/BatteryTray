@@ -134,11 +134,14 @@ void InfoPanel::show() {
 
     reset_rate_window(); // whatever was in it dates from the last time the panel was up
     sample();
+
+    // State first, window second: relayout() lands the window on the tray's
+    // monitor and a differing scale there comes straight back as a WM_DPICHANGED
+    // sent from inside SetWindowPos, while showing the window can already deliver
+    // WM_ACTIVATE. Both handlers act only on a panel they believe is up.
+    visible_ = true;
     relayout();
 
-    // State first, window second: showing it can already deliver WM_ACTIVATE,
-    // and a hide arriving in the middle has to find the panel consistent.
-    visible_ = true;
     SetTimer(window_, kTimerId, kTimerIntervalMs, nullptr);
     ShowWindow(window_, SW_SHOW);
     // Focus is what makes WM_ACTIVATE arrive, and losing it is how the panel
@@ -155,8 +158,14 @@ void InfoPanel::hide() {
     // of the program is built to avoid.
     KillTimer(window_, kTimerId);
     ShowWindow(window_, SW_HIDE);
+    // Only a real hide opens the debounce window. toggle() sends the click the
+    // window swallowed back through here, and stamping the time on that path too
+    // would re-arm the window on every click: clicking faster than it is long
+    // would then keep the panel down for good.
+    if (visible_) {
+        hidden_ms_ = GetTickCount64();
+    }
     visible_ = false;
-    hidden_ms_ = GetTickCount64();
     device_.close();
     date_ = {}; // read from the device, so it dies with the handle
     has_sample_ = false;
@@ -362,9 +371,16 @@ void InfoPanel::relayout() {
     const SIZE size = measure();
 
     // Rounded corners are cut out of the window shape, which is the only way a
-    // plain GDI popup gets them; the region is owned by the system afterwards.
+    // plain GDI popup gets them.
     const int corner = scale(kCornerDip) * 2;
-    SetWindowRgn(window_, CreateRoundRectRgn(0, 0, size.cx + 1, size.cy + 1, corner, corner), FALSE);
+    unique_region region(CreateRoundRectRgn(0, 0, size.cx + 1, size.cy + 1, corner, corner));
+    // The system takes the region over only once the call has succeeded; on
+    // failure it is still ours, and the window keeps the shape it had. The handle
+    // is tested separately because a null one is not that failure: SetWindowRgn
+    // reads it as "no region at all", succeeds, and squares the corners off.
+    if (region && SetWindowRgn(window_, region.get(), FALSE)) {
+        region.release();
+    }
 
     const POINT origin = anchor_origin(size);
     SetWindowPos(window_, HWND_TOPMOST, origin.x, origin.y, size.cx, size.cy, SWP_NOACTIVATE);
